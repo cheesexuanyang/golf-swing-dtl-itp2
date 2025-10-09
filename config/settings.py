@@ -6,13 +6,13 @@ All constants and configuration values are centralized here.
 import os
 
 # === DIRECTORY CONFIGURATION ===
-BASE_DIR = "/home/raspberrypi"
+BASE_DIR = "/home/raspberry"
 VIDEO_DIR = os.path.join(BASE_DIR, "Videos")
 MODEL_DIR = os.path.join(BASE_DIR, "models")
 
 # === GOOGLE CLOUD STORAGE ===
-BUCKET_NAME = "golf-swing-dtl"
-GCS_VIDEO_PREFIX = "dtl_videos"
+BUCKET_NAME = "golf-swing-models"
+GCS_VIDEO_PREFIX = "golf_videos"
 GCS_MODEL_NAME = "best_model.keras"  # Adjust to your actual model name
 
 # === CAMERA CONFIGURATION ===
@@ -92,7 +92,7 @@ AUTO_RECORDING_DURATION = 20    # seconds for auto-triggered recordings
 
 # === FLASK CONFIGURATION ===
 FLASK_HOST = '0.0.0.0'
-FLASK_PORT = 5001
+FLASK_PORT = 5000
 FLASK_DEBUG = False
 
 # === LOGGING CONFIGURATION ===
