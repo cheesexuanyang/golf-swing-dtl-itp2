@@ -56,7 +56,8 @@ class VideoRecorder:
         
         log_recording_event(logger, "Video recorder initialized with Django integration")
     
-    def start_recording(self, duration: int, user_id: str, assignee_id: str = None, auto_triggered: bool = False) -> bool:
+    def start_recording(self, duration: int, user_id: str, assignee_id: str = None, 
+               auto_triggered: bool = False, camera_id: str = "face-on") -> bool:
         """
         Enhanced to accept both operator and assignee IDs
         """
@@ -77,7 +78,7 @@ class VideoRecorder:
             # Pass both IDs to the recording thread
             self.recording_thread = threading.Thread(
                 target=self._record_video,
-                args=(duration, user_id, assignee_id, auto_triggered) 
+                args=(duration, user_id, assignee_id, auto_triggered, camera_id)  # ✅ Pass it here
             )
             self.recording_thread.start()
             
@@ -86,7 +87,7 @@ class VideoRecorder:
             self.is_recording = False
             return False
 
-    def _upload_to_django(self, video_path: str, operator_id: str, assignee_id: str) -> bool:
+    def _upload_to_django(self, video_path: str, operator_id: str, assignee_id: str, video_type: str) -> bool:
         """
         NEW METHOD: Upload video to Django server instead of direct GCS
         
@@ -108,7 +109,7 @@ class VideoRecorder:
                 data = {
                     'operator_id': operator_id,
                     'assignee_id': assignee_id,
-                    'video_type': 'face-on'  # Default type
+                    'video_type': video_type  # Default type
                 }
                 
                 # POST to Django
@@ -204,19 +205,29 @@ class VideoRecorder:
             log_error(logger, "VideoRecorder.wait_for_recording_completion", e)
             return False
     
-    def _record_video(self, duration: int, user_id: str, assignee_id: str, auto_triggered: bool) -> None:
+    def _record_video(self, duration: int, user_id: str, assignee_id: str, 
+                 auto_triggered: bool, camera_id: str = "face-on") -> None:
         """
-        MODIFIED: Internal method that uploads to Django first, GCS as fallback
+        🔧 ENHANCED: Internal recording method with camera_id in filename
+        
+        Args:
+            duration: Recording duration
+            user_id: Operator ID
+            assignee_id: Assignee ID
+            auto_triggered: Whether auto-triggered
+            camera_id: Camera identifier (face-on or down-line)  # 🆕 NEW
         """
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         
-        # Create filename (keep same format)
+        # 🆕 ENHANCED FILENAME GENERATION with camera_id
         if user_id == assignee_id:
             # Same person recording for themselves
-            video_filename = f"{user_id}_swing_{timestamp}.mp4"
+            # Format: {user_id}_{camera_id}_swing_{timestamp}.mp4
+            video_filename = f"{user_id}_{camera_id}_swing_{timestamp}.mp4"
         else:
             # Different people (coach recording for student)
-            video_filename = f"{user_id}_{assignee_id}_swing_{timestamp}.mp4"
+            # Format: {operator_id}_{assignee_id}_{camera_id}_swing_{timestamp}.mp4
+            video_filename = f"{user_id}_{assignee_id}_{camera_id}_swing_{timestamp}.mp4"
         
         self.current_video_path = os.path.join(VIDEO_DIR, video_filename)
         self.current_destination_blob = get_gcs_blob_name(video_filename)
@@ -228,21 +239,22 @@ class VideoRecorder:
             if not self.camera_manager.switch_to_recording_mode():
                 raise Exception("Failed to switch camera to recording mode")
             
-            time.sleep(0.2)  # Brief pause after mode switch
+            time.sleep(0.2)
             
             # Start recording
-            encoder = H264Encoder(10000000)  # 10 Mbps bitrate
+            encoder = H264Encoder(10000000)
             video_output = FfmpegOutput(self.current_video_path)
             
             self.camera_manager.picam2.start_recording(encoder, output=video_output)
             
+            # 🆕 Enhanced logging with camera_id
             log_recording_event(logger, "Recording started", 
-                            f"file: {video_filename}, operator: {user_id}, assignee: {assignee_id}")
+                            f"file: {video_filename}, camera: {camera_id}, operator: {user_id}, assignee: {assignee_id}")
             
-            # Record for specified duration or until early stop
+            # Record for duration or until early stop
             start_time = time.time()
             while time.time() - start_time < duration:
-                time.sleep(0.1)  # Check every 100ms
+                time.sleep(0.1)
                 if self.stop_recording_early:
                     elapsed = time.time() - start_time
                     log_recording_event(logger, "Early stop detected", 
@@ -252,7 +264,6 @@ class VideoRecorder:
             # Stop recording
             self.camera_manager.picam2.stop_recording()
             
-            # Log recording completion
             actual_duration = time.time() - start_time
             if self.stop_recording_early:
                 log_success(logger, "Recording completed early", 
@@ -266,11 +277,12 @@ class VideoRecorder:
                 log_error(logger, "VideoRecorder._record_video", 
                         Exception("Failed to switch back to preview mode"))
             
-            # MODIFIED: Try Django upload first, fallback to GCS
+            # Upload to Django (existing code stays the same)
             upload_success = self._upload_to_django(
                 self.current_video_path, 
-                user_id,  # operator_id
-                assignee_id  # assignee_id
+                user_id,
+                assignee_id,
+                'down-line'
             )
             
             if not upload_success:
@@ -283,7 +295,6 @@ class VideoRecorder:
         except Exception as e:
             log_error(logger, "VideoRecorder._record_video", e)
             
-            # Try to recover camera to preview mode
             try:
                 self.camera_manager.switch_to_preview_mode()
                 log_recording_event(logger, "Camera recovered to preview mode")
@@ -293,13 +304,12 @@ class VideoRecorder:
         finally:
             self.is_recording = False
             
-            # Call callback if set
             if self.on_recording_stopped:
                 try:
                     self.on_recording_stopped(upload_success)
                 except Exception as e:
                     log_error(logger, "VideoRecorder.on_recording_stopped callback", e)
-    
+
     def get_recording_status(self) -> dict:
         """
         Get current recording status

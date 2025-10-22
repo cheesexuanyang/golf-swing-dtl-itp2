@@ -6,6 +6,8 @@ Ties together all modules and provides web interface
 import time
 import threading
 from flask import Flask, Response, render_template, jsonify, request
+import requests
+import uuid
 
 # Import our modular components
 from config.settings import (
@@ -46,7 +48,7 @@ class GolfCameraSystem:
         
         # System state
         self.auto_recording_enabled = False
-        self.pose_detection_enabled = True
+        self.pose_detection_enabled = False
         self.current_pose_stage = "waiting"  # waiting, ready, recording, cooldown
         self.pose_start_time = None
         
@@ -108,37 +110,36 @@ class GolfCameraSystem:
             return False
     
     def process_frame_for_streaming(self, frame):
-        """Process frame for streaming with pose detection and overlays"""
+        """
+        🔧 SIMPLIFIED: Process frame for streaming WITHOUT auto-recording logic
+        Slave camera only shows basic overlays
+        """
         try:
-            # Process pose detection if enabled
+            # Optional: Show pose detection for debugging (if enabled)
             if self.pose_detection_enabled and self.pose_classifier.model_manager.is_loaded:
                 frame, predicted_class, confidence, p1_confidence, p10_confidence = \
                     self.pose_classifier.classify_pose(frame)
-                
-                # Auto-recording logic
-                self._handle_auto_recording_logic(predicted_class, p1_confidence, p10_confidence)
                 
                 # Add pose information overlays
                 self.camera_manager.add_overlay_text(frame, f"Pose: {predicted_class}", (10, 70))
                 self.camera_manager.add_overlay_text(frame, f"P1: {p1_confidence:.2f}", (10, 100))
                 self.camera_manager.add_overlay_text(frame, f"P10: {p10_confidence:.2f}", (10, 130))
-                self.camera_manager.add_overlay_text(frame, f"Stage: {self.current_pose_stage}", (10, 160))
-                
-                if self.auto_recording_enabled:
-                    self.camera_manager.add_overlay_text(frame, "AUTO REC: ON", (10, 190), 
-                                                    color=(255, 0, 0))
-                
-                # 🔧 FIXED: Show user context status
-                if self.current_operator_id:
-                    self.camera_manager.add_overlay_text(frame, f"User: {self.current_operator_id[:8]}...", (10, 220), 
-                                                    color=(0, 255, 0))
-                else:
-                    self.camera_manager.add_overlay_text(frame, "No User Context", (10, 220), 
-                                                    color=(255, 255, 0))
             
-            elif not self.pose_classifier.model_manager.is_loaded:
-                self.camera_manager.add_overlay_text(frame, "Model Loading...", (10, 70), 
-                                                color=(0, 0, 255))
+            # 🔧 REMOVED: No auto-recording logic here for slave camera
+            
+            # Show camera mode status
+            self.camera_manager.add_overlay_text(frame, "DOWN-THE-LINE (SLAVE)", (10, 40), 
+                                                color=(255, 165, 0))  # Orange
+            
+            # Show if waiting for master command
+            if not self.video_recorder.is_recording:
+                self.camera_manager.add_overlay_text(frame, "Waiting for Master...", (10, 190), 
+                                                    color=(0, 255, 255))  # Cyan
+            
+            # Show user context if set
+            if self.current_operator_id:
+                self.camera_manager.add_overlay_text(frame, f"User: {self.current_operator_id[:8]}...", (10, 220), 
+                                                color=(0, 255, 0))
             
             # Add recording indicator if recording
             if self.video_recorder.is_recording:
@@ -149,94 +150,6 @@ class GolfCameraSystem:
         except Exception as e:
             log_error(logger, "GolfCameraSystem.process_frame_for_streaming", e)
             return frame
-    
-    def _handle_auto_recording_logic(self, predicted_class: str, 
-                           p1_confidence: float, p10_confidence: float) -> None:
-        """Handle auto-recording logic"""
-        
-        if not self.auto_recording_enabled:
-            return
-        
-        # Check if we have user context
-        if not self.current_operator_id or not self.current_assignee_id:
-            print("Incomplete user context - auto recording disabled")
-            return
-        
-        current_time = time.time()
-        
-        P1_THRESHOLD = 0.7
-        P10_THRESHOLD = 0.7
-        MIN_P1_DURATION = 1.0
-        SWING_DETECTION_WINDOW = 25.0
-        
-        try:
-            if not self.video_recorder.is_recording:
-                if self.current_pose_stage == "waiting":
-                    if predicted_class == "P1" and p1_confidence > P1_THRESHOLD:
-                        self.current_pose_stage = "ready"
-                        self.pose_start_time = current_time
-                        print(f"🏌️ P1 detected! Ready to record... (conf: {p1_confidence:.2f})")
-                
-                elif self.current_pose_stage == "ready":
-                    time_in_ready = current_time - (self.pose_start_time or 0)
-                    
-                    if time_in_ready > MIN_P1_DURATION:
-                        if predicted_class in ["P1", "P2", "P3"]:
-                            self.current_pose_stage = "recording"
-                            self.video_recorder.stop_recording_early = False
-                            # 🚀 ENHANCED: Pass both operator and assignee
-                            success = self.video_recorder.start_recording(
-                                user_id=self.current_operator_id,      # Who is recording
-                                assignee_id=self.current_assignee_id,  # Who it's for
-                                duration=20, 
-                                auto_triggered=True
-                            )
-                            if success:
-                                print(f"🎥 Auto recording started - Operator: {self.current_operator_id}, For: {self.current_assignee_id}")
-                            else:
-                                print("❌ Failed to start auto recording")
-                                self.current_pose_stage = "waiting"
-                        else:
-                            self.current_pose_stage = "waiting"
-                            print("⚠️ Lost P1 detection, resetting...")
-
-                    elif predicted_class in ["P2", "P3"] and time_in_ready > 0.5:
-                        self.current_pose_stage = "recording"
-                        # ✅ CRITICAL FIX: Use stored user_id for early movement detection
-                        self.video_recorder.stop_recording_early = False
-                        success = self.video_recorder.start_recording(
-                            user_id=self.current_user_id,  # ✅ Use stored user_id instead of hardcoded
-                            duration=20, 
-                            auto_triggered=True
-                        )
-                        if success:
-                            print(f"🎥 Early swing movement detected - Starting recording for user: {self.current_user_id}")
-                        else:
-                            print("❌ Failed to start early auto recording")
-                            self.current_pose_stage = "waiting"
-            
-            # ✅ CRITICAL: Fixed P10 stop logic with DIRECT ASSIGNMENT ONLY
-            elif self.video_recorder.is_recording and self.current_pose_stage == "recording":
-                if predicted_class == "P10" and p10_confidence > P10_THRESHOLD:
-                    self.current_pose_stage = "cooldown"
-                    # ✅ DIRECT ASSIGNMENT like original (not method call)
-                    self.video_recorder.stop_recording_early = True
-                    print(f"🛑 P10 detected! Signaling early stop... (conf: {p10_confidence:.2f})")
-                
-                elif current_time - (self.pose_start_time or 0) > SWING_DETECTION_WINDOW:
-                    self.current_pose_stage = "cooldown"
-                    # ✅ DIRECT ASSIGNMENT like original (not method call)
-                    self.video_recorder.stop_recording_early = True
-                    print("⏰ Recording timeout - Signaling stop!")
-            
-            # Reset to waiting after cooldown
-            if self.current_pose_stage == "cooldown" and not self.video_recorder.is_recording:
-                if current_time - (self.pose_start_time or 0) > 5:
-                    self.current_pose_stage = "waiting"
-                    print("⏰ Ready for next swing detection")
-                    
-        except Exception as e:
-            log_error(logger, "GolfCameraSystem._handle_auto_recording_logic", e)
     
     def get_system_status(self) -> dict:
         """Get comprehensive system status"""
@@ -323,15 +236,15 @@ def video_feed():
 
 @app.route('/start_recording', methods=['POST'])
 def start_recording():
-    """Enhanced recording with assignee support"""
+    """Manual recording - useful for testing slave camera"""
     try:
         data = request.get_json()
         if not data:
             return jsonify({"error": "Invalid JSON payload"}), 400
 
         duration = int(data.get('duration', 10))
-        user_id = data.get('user_id')  # Who is recording
-        assignee_id = data.get('assignee_id')  # Who it's for
+        user_id = data.get('user_id')
+        assignee_id = data.get('assignee_id')
 
         if not user_id:
             return jsonify({"error": "user_id is required"}), 400
@@ -345,13 +258,14 @@ def start_recording():
         success = golf_system.video_recorder.start_recording(
             duration=duration, 
             user_id=user_id,
-            assignee_id=assignee_id
+            assignee_id=assignee_id,
+            camera_id="down-line"
         )
 
         if success:
             return jsonify({
                 "status": "success", 
-                "message": f"Recording started - Operator: {user_id}, Video for: {assignee_id or user_id}"
+                "message": f"Manual recording started - Operator: {user_id}, Video for: {assignee_id or user_id}"
             })
         else:
             return jsonify({"error": "Failed to start recording"}), 500
@@ -389,29 +303,17 @@ def set_user_context():
 
 @app.route('/toggle_auto_recording', methods=['POST'])
 def toggle_auto_recording():
-    """Toggle auto recording based on pose detection"""
+    """
+    🔧 DISABLED for slave camera
+    Returns error message explaining this is a slave camera
+    """
     try:
-        if not golf_system.pose_classifier.model_manager.is_loaded:
-            return jsonify({"status": "error", "message": "Model not loaded yet"}), 400
-        
-        # 🔧 FIXED: Check if user context is set before enabling auto recording
-        if not golf_system.current_operator_id:
-            return jsonify({
-                "status": "error", 
-                "message": "No user context set. Please start Live Feed first to set user context."
-            }), 400
-        
-        golf_system.auto_recording_enabled = not golf_system.auto_recording_enabled
-        
-        if not golf_system.auto_recording_enabled:
-            golf_system.current_pose_stage = "waiting"
-        
         return jsonify({
-            "status": "success", 
-            "auto_recording_enabled": golf_system.auto_recording_enabled,
-            "message": f"Auto recording {'enabled' if golf_system.auto_recording_enabled else 'disabled'}",
-            "user_id": golf_system.current_operator_id  # 🔧 FIXED: Use correct variable
-        })
+            "status": "error", 
+            "message": "Auto-recording disabled on Down-the-Line (slave) camera. Only Face-On (master) camera controls recording.",
+            "auto_recording_enabled": False,
+            "camera_mode": "slave"
+        }), 400
         
     except Exception as e:
         log_error(logger, "toggle_auto_recording endpoint", e)
@@ -419,14 +321,15 @@ def toggle_auto_recording():
 
 @app.route('/toggle_pose_detection', methods=['POST'])
 def toggle_pose_detection():
-    """Toggle pose detection"""
+    """Toggle pose detection - optional for debugging on slave"""
     try:
         golf_system.pose_detection_enabled = not golf_system.pose_detection_enabled
         
         return jsonify({
             "status": "success", 
             "pose_detection_enabled": golf_system.pose_detection_enabled,
-            "message": f"Pose detection {'enabled' if golf_system.pose_detection_enabled else 'disabled'}"
+            "message": f"Pose detection {'enabled' if golf_system.pose_detection_enabled else 'disabled'} (debugging only)",
+            "camera_mode": "slave"
         })
         
     except Exception as e:
@@ -590,6 +493,174 @@ def cleanup_system(error):
     if error:
         log_error(logger, "Flask teardown", error)
 
+@app.route('/api/remote_start_recording', methods=['POST'])
+def api_remote_start_recording():
+    try:
+        data = request.get_json()
+        if not data:
+            return jsonify({"error": "Invalid JSON payload"}), 400
+        
+        operator_id = data.get('operator_id')
+        assignee_id = data.get('assignee_id', operator_id)
+        duration = int(data.get('duration', 20))
+        session_id = data.get('session_id')
+        camera_id = data.get('camera_id', 'down-line')
+        
+        # 🔧 ADD DEBUG LOGGING
+        print(f"🎬 REMOTE START COMMAND RECEIVED:")
+        print(f"   Session: {session_id}")
+        print(f"   Operator: {operator_id}")
+        print(f"   Assignee: {assignee_id}")
+        print(f"   Duration: {duration}s")
+        print(f"   Already recording: {golf_system.video_recorder.is_recording}")
+        
+        if not operator_id:
+            return jsonify({"error": "operator_id is required"}), 400
+        
+        # Check if already recording
+        if golf_system.video_recorder.is_recording:
+            print(f"⚠️  Already recording - ignoring command")
+            return jsonify({
+                "status": "warning",
+                "message": "Already recording",
+                "is_recording": True
+            }), 409
+        
+        # Set user context
+        golf_system.set_user_context(operator_id, 'coach', assignee_id)
+        
+        # Start recording with camera_id
+        success = golf_system.video_recorder.start_recording(
+            duration=duration,
+            user_id=operator_id,
+            assignee_id=assignee_id,
+            auto_triggered=True,
+            camera_id="down-line"  # 🔧 FIX: Specify camera ID
+        )
+        
+        if success:
+            log_success(logger, "Remote recording started", 
+                       f"session: {session_id}, operator: {operator_id}, assignee: {assignee_id}")
+            
+            print(f"🎥 REMOTE RECORDING STARTED (Down-the-Line)")
+            print(f"   Commanded by: Face-On Camera")
+            print(f"   Session ID: {session_id}")
+            print(f"   Operator: {operator_id}")
+            print(f"   Assignee: {assignee_id}")
+            print(f"   Duration: {duration}s")
+            
+            return jsonify({
+                "status": "success",
+                "message": "Recording started via remote command",
+                "camera_id": camera_id,
+                "session_id": session_id,
+                "operator_id": operator_id,
+                "assignee_id": assignee_id,
+                "duration": duration,
+                "is_recording": True
+            })
+        else:
+            return jsonify({
+                "error": "Failed to start recording",
+                "camera_id": camera_id
+            }), 500
+    
+    except ValueError as e:
+        return jsonify({"error": f"Invalid duration value: {str(e)}"}), 400
+    except Exception as e:
+        log_error(logger, "api_remote_start_recording endpoint", e)
+        return jsonify({"error": str(e)}), 500
+
+@app.route('/api/remote_stop_recording', methods=['POST'])
+def api_remote_stop_recording():
+    """
+    Remote endpoint for Face-On camera to stop recording early
+    (e.g., when P10 detected on master camera)
+    
+    Expected JSON payload:
+    {
+        "reason": "p10_detected",  // or "timeout", "manual"
+        "session_id": "sync_123456789"  // optional
+    }
+    """
+    try:
+        data = request.get_json() or {}
+        reason = data.get('reason', 'remote_command')
+        session_id = data.get('session_id')
+        
+        # Check if currently recording
+        if not golf_system.video_recorder.is_recording:
+            return jsonify({
+                "status": "warning",
+                "message": "Not currently recording",
+                "is_recording": False
+            }), 200  # Not an error, just FYI
+        
+        # Signal early stop
+        golf_system.video_recorder.stop_recording_early = True
+        
+        log_success(logger, "Remote stop signal received", 
+                   f"reason: {reason}, session: {session_id}")
+        
+        print(f"🛑 REMOTE STOP SIGNAL RECEIVED (Down-the-Line)")
+        print(f"   Reason: {reason}")
+        print(f"   Session ID: {session_id}")
+        print(f"   Stopping recording...")
+        
+        return jsonify({
+            "status": "success",
+            "message": f"Stop signal sent - reason: {reason}",
+            "reason": reason,
+            "session_id": session_id,
+            "camera_id": "down-line"
+        })
+    
+    except Exception as e:
+        log_error(logger, "api_remote_stop_recording endpoint", e)
+        return jsonify({"error": str(e)}), 500
+
+@app.route('/api/camera_status', methods=['GET'])
+def api_camera_status():
+    """
+    Check camera status - useful for master to verify slave is ready
+    """
+    try:
+        return jsonify({
+            "status": "success",
+            "camera_id": "down-line",
+            "camera_type": "down-the-line",
+            "is_recording": golf_system.video_recorder.is_recording,
+            "camera_initialized": golf_system.camera_manager.is_initialized,
+            "models_loaded": golf_system.pose_classifier.model_manager.is_loaded,
+            "auto_recording_enabled": golf_system.auto_recording_enabled,  # Should be False
+            "pose_detection_enabled": golf_system.pose_detection_enabled,
+            "current_operator": golf_system.current_operator_id,
+            "current_assignee": golf_system.current_assignee_id,
+            "mode": "slave"
+        })
+    
+    except Exception as e:
+        log_error(logger, "api_camera_status endpoint", e)
+        return jsonify({"error": str(e)}), 500
+
+@app.route('/api/ping', methods=['GET'])
+def api_ping():
+    """
+    Simple health check endpoint - master camera can use this to verify
+    slave camera is online and reachable
+    """
+    try:
+        return jsonify({
+            "status": "success",
+            "message": "pong",
+            "camera_id": "down-line",
+            "timestamp": time.time(),
+            "uptime_seconds": time.time() - golf_system.camera_manager.frame_skip_counter  # Approximate
+        })
+    
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
 def cleanup_on_exit():
     """Cleanup function to call on application exit"""
     golf_system.cleanup()
@@ -601,13 +672,20 @@ if __name__ == '__main__':
     atexit.register(cleanup_on_exit)
     
     # Print startup information
-    print(f"📷 Starting Golf Swing Camera Server - FULLY MODULAR! 🚀")
+    print(f"📷 Starting Golf Camera System - DOWN-THE-LINE (SLAVE MODE) 🚀")
+    print(f"─" * 60)
     print(f"💾 Videos saved to: {golf_system.video_recorder.get_stats()['video_directory']}")
     print(f"🧠 AI model loaded: {golf_system.pose_classifier.model_manager.is_loaded}")
     print(f"🌐 Access interface at: http://<your-pi-ip>:{FLASK_PORT}")
     print(f"🎬 Preview: {golf_system.camera_manager.get_camera_info()['preview_size']}")
     print(f"🎬 Recording: {golf_system.camera_manager.get_camera_info()['recording_size']}")
-    print(f"🚀 MODULAR: Clean separation of concerns for maintainability!")
+    print(f"─" * 60)
+    print(f"📹 CAMERA MODE: DOWN-THE-LINE (SLAVE)")
+    print(f"   ❌ Auto-recording: DISABLED")
+    print(f"   ❌ Auto-detection: DISABLED")
+    print(f"   ✅ Remote control: WAITING FOR MASTER")
+    print(f"   ✅ Manual recording: AVAILABLE FOR TESTING")
+    print(f"─" * 60)
     
     try:
         app.run(host=FLASK_HOST, port=FLASK_PORT, debug=FLASK_DEBUG, threaded=True)
